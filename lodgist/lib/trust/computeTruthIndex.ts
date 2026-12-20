@@ -1,13 +1,7 @@
 import type { PrismaClient, TrustComponent } from "@prisma/client";
+import TRUST_COMPONENTS from "../../../packages/db/src/trust-components.json";
 
-export const DEFAULT_TRUST_COMPONENTS = [
-  { key: "title_document",       label: "Title Document Verified",     weight: 30 },
-  { key: "landlord_identity",    label: "Landlord Identity Confirmed",  weight: 25 },
-  { key: "agent_physical_visit", label: "Agent Physical Inspection",    weight: 20 },
-  { key: "price_market_check",   label: "Price Market Validated",       weight: 10 },
-  { key: "no_active_disputes",   label: "No Active Disputes on Record", weight: 10 },
-  { key: "legal_consent",        label: "Legal Consent on File",        weight: 5  },
-] as const;
+export const DEFAULT_TRUST_COMPONENTS = TRUST_COMPONENTS;
 
 export function computeTruthIndex(components: TrustComponent[]): number {
   if (components.length === 0) return 0;

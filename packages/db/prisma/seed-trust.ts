@@ -18,15 +18,7 @@ import {
 } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
 import pg from "pg";
-
-const TRUST_COMPONENTS = [
-  { key: "title_document",       label: "Title Document Verified",     weight: 30 },
-  { key: "landlord_identity",    label: "Landlord Identity Confirmed",  weight: 25 },
-  { key: "agent_physical_visit", label: "Agent Physical Inspection",    weight: 20 },
-  { key: "price_market_check",   label: "Price Market Validated",       weight: 10 },
-  { key: "no_active_disputes",   label: "No Active Disputes on Record", weight: 10 },
-  { key: "legal_consent",        label: "Legal Consent on File",        weight: 5  },
-] as const;
+import TRUST_COMPONENTS from "../src/trust-components.json";
 
 if (process.env.LODGIST_LEGACY_FICTIONAL_SEED !== "1") {
   console.error("Refusing prisma/seed-trust.ts. It invents homes, a verified user, and a trust score. Use: node prisma/seed-owerri-home.js");

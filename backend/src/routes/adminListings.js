@@ -2,6 +2,7 @@ const express = require("express");
 const { requireAuth, requireRole } = require("../middleware/auth");
 const asyncHandler = require("../middleware/asyncHandler");
 const logger = require("../utils/logger");
+const TRUST_COMPONENTS = require("../../../packages/db/src/trust-components.json");
 const {
   isExampleListing,
   isEligiblePublicListing,
@@ -14,6 +15,7 @@ const VERIFIED_LABEL = "Verified by Lodgist";
 const REVIEWED_LABEL = "Lodgist-reviewed";
 const NOT_REVIEWED_LABEL = "Not reviewed by Lodgist";
 const MAX_REASON = 500;
+const MAX_COMPONENT_NOTES = 1000;
 const MAX_AUDIT = 50;
 const BLOCKED_RISK = new Set(["FLAGGED", "SUSPENDED"]);
 
@@ -106,6 +108,56 @@ function rejectionReason(body) {
   if (!trimmed) return { error: "A rejection reason is required." };
   if (trimmed.length > MAX_REASON) return { error: "That reason is too long." };
   return { reason: trimmed };
+}
+
+function parseTrustChecks(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body) ||
+      Object.keys(body).length !== 1 || !Object.hasOwn(body, "checks")) {
+    return { error: "Request body must contain only checks." };
+  }
+
+  const checks = body.checks;
+  if (!checks || typeof checks !== "object" || Array.isArray(checks)) {
+    return { error: "Checks must be an object containing every trust component." };
+  }
+
+  const expectedKeys = TRUST_COMPONENTS.map((component) => component.key);
+  const receivedKeys = Object.keys(checks);
+  if (receivedKeys.length !== expectedKeys.length ||
+      expectedKeys.some((key) => !Object.hasOwn(checks, key))) {
+    return { error: "Checks must include exactly the supported trust components." };
+  }
+
+  for (const component of TRUST_COMPONENTS) {
+    const check = checks[component.key];
+    if (!check || typeof check !== "object" || Array.isArray(check)) {
+      return { error: `Check '${component.key}' must be an object.` };
+    }
+
+    const checkKeys = Object.keys(check);
+    if (checkKeys.some((key) => key !== "passed" && key !== "notes")) {
+      return { error: `Check '${component.key}' contains an unsupported field.` };
+    }
+    if (typeof check.passed !== "boolean") {
+      return { error: `Check '${component.key}' must include a boolean passed value.` };
+    }
+    if (Object.hasOwn(check, "notes") &&
+        check.notes !== null &&
+        (typeof check.notes !== "string" || check.notes.length > MAX_COMPONENT_NOTES)) {
+      return { error: `Check '${component.key}' notes must be null or a string of at most ${MAX_COMPONENT_NOTES} characters.` };
+    }
+  }
+
+  return { checks };
+}
+
+function calculateTruthIndex(checks) {
+  return Math.round(
+    TRUST_COMPONENTS.reduce(
+      (score, component) => score + (checks[component.key].passed ? component.weight : 0),
+      0,
+    ),
+  );
 }
 
 function cannotPublish(listing) {
@@ -270,6 +322,90 @@ function adminListingsRouter(prisma) {
         listingId: id,
       });
       return res.status(500).json({ success: false, error: "We could not record this verification. Try again." });
+    }
+  }));
+
+  router.post("/:id/verify-components", asyncHandler(async (req, res) => {
+    const id = parseListingId(req.params.id);
+    if (!id) return res.status(400).json({ success: false, error: "Invalid listing ID" });
+    const parsed = parseTrustChecks(req.body);
+    if (parsed.error) return res.status(400).json({ success: false, error: parsed.error });
+
+    try {
+      const existing = await loadListing(id);
+      if (!existing) return res.status(404).json({ success: false, error: "Listing not found" });
+      if (isExampleListing(existing)) {
+        return res.status(409).json({ success: false, error: "Example listings cannot be verified." });
+      }
+
+      const truthIndex = calculateTruthIndex(parsed.checks);
+      const checkedAt = new Date();
+      const result = await prisma.$transaction(async (transaction) => {
+        const components = [];
+        for (const component of TRUST_COMPONENTS) {
+          const check = parsed.checks[component.key];
+          const data = {
+            label: component.label,
+            weight: component.weight,
+            passed: check.passed,
+            notes: check.notes ?? null,
+            verifiedAt: check.passed ? checkedAt : null,
+          };
+          const saved = await transaction.trustComponent.upsert({
+            where: {
+              listingId_componentKey: {
+                listingId: id,
+                componentKey: component.key,
+              },
+            },
+            create: {
+              listingId: id,
+              componentKey: component.key,
+              ...data,
+            },
+            update: data,
+          });
+          components.push({
+            componentKey: saved.componentKey,
+            label: saved.label,
+            weight: saved.weight,
+            passed: saved.passed,
+            notes: saved.notes,
+            verifiedAt: saved.verifiedAt,
+          });
+        }
+
+        const audit = {
+          ...auditEntry(existing, "verify_components", req.user.id, null),
+          truthIndex,
+          passedComponents: components.filter((component) => component.passed)
+            .map((component) => component.componentKey),
+        };
+        const updated = await transaction.listing.update({
+          where: { id },
+          data: {
+            truthIndex,
+            adminAudit: appendAudit(existing, audit),
+          },
+        });
+        return { updated, components };
+      });
+
+      return res.json({
+        success: true,
+        data: {
+          ...adminView({ ...existing, ...result.updated }),
+          truthIndex,
+          components: result.components,
+        },
+      });
+    } catch (error) {
+      logger.error("Error verifying listing trust components", {
+        code: error.code || error.name,
+        message: error.message,
+        listingId: id,
+      });
+      return res.status(500).json({ success: false, error: "We could not record these trust checks. Try again." });
     }
   }));
 
