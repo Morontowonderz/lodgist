@@ -1,0 +1,3 @@
+{
+  "install": "COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash .cursor/setup/install.sh && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm --dir lodgist exec prisma generate --config prisma.config.ts"
+}
