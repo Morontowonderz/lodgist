@@ -1,0 +1,60 @@
+name: Lodgist admin audit PostgreSQL
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'backend/src/routes/adminListings.js'
+      - 'backend/__tests__/adminAuditPostgres.integration.test.js'
+      - 'packages/db/prisma/**'
+      - '.github/workflows/admin-audit-postgres.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-concurrency:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: lodgist_ci
+          POSTGRES_PASSWORD: lodgist_ci
+          POSTGRES_DB: lodgist_audit_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U lodgist_ci -d lodgist_audit_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://lodgist_ci:lodgist_ci@127.0.0.1:5432/lodgist_audit_ci
+      DIRECT_URL: postgresql://lodgist_ci:lodgist_ci@127.0.0.1:5432/lodgist_audit_ci
+      LODGIST_AUDIT_TEST_DATABASE_URL: postgresql://lodgist_ci:lodgist_ci@127.0.0.1:5432/lodgist_audit_ci
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v3
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install database package
+        working-directory: packages/db
+        run: pnpm install --frozen-lockfile
+      - name: Generate Prisma client and create disposable schema
+        working-directory: packages/db
+        run: |
+          pnpm exec prisma generate --config prisma.config.ts
+          pnpm exec prisma db push --config prisma.config.ts
+      - name: Install backend
+        working-directory: backend
+        run: npm ci
+      - name: Verify concurrent HTTP requests on real PostgreSQL
+        working-directory: backend
+        run: node --test __tests__/adminAuditPostgres.integration.test.js

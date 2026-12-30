@@ -2,6 +2,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const express = require("express");
 const jwt = require("jsonwebtoken");
+const TRUST_COMPONENTS = require("../../packages/db/src/trust-components.json");
 const listingsRouter = require("../src/routes/listings");
 const adminListingsRouter = require("../src/routes/adminListings");
 
@@ -48,7 +49,8 @@ function matches(where, row) {
 
 function memory(initial) {
   const rows = initial.map((row) => ({ ...row }));
-  const calls = { update: 0, create: 0 };
+  const trustComponents = new Map();
+  const calls = { update: 0, create: 0, trustUpsert: 0 };
   const prisma = {
     listing: {
       findMany: async ({ where }) => rows.filter((row) => matches(where, row)).map((row) => ({ ...row })),
@@ -69,12 +71,30 @@ function memory(initial) {
         return { id: 50, ...data };
       },
     },
+    trustComponent: {
+      upsert: async ({ where, create, update }) => {
+        calls.trustUpsert += 1;
+        const key = where.listingId_componentKey.componentKey;
+        const prior = trustComponents.get(key);
+        const saved = {
+          id: prior ? prior.id : key,
+          listingId: where.listingId_componentKey.listingId,
+          componentKey: key,
+          ...prior,
+          ...(prior ? update : create),
+        };
+        trustComponents.set(key, saved);
+        return { ...saved };
+      },
+    },
+    $queryRaw: async (_query, id) => rows.filter((row) => row.id === id).map((row) => ({ id: row.id })),
+    $transaction: async (operation) => operation(prisma),
     review: {
       groupBy: async () => [],
       aggregate: async () => ({ _avg: { rating: null }, _count: 0 }),
     },
   };
-  return { rows, calls, prisma };
+  return { rows, calls, prisma, trustComponents };
 }
 
 function home(overrides) {
@@ -276,6 +296,129 @@ test("a verified flag without a reviewer does not become the public badge", asyn
     assert.equal(res.body.data[0].evidenceVerified, false);
     assert.equal(res.body.data[0].verificationLabel, "Not verified by Lodgist");
     assert.equal(res.body.data[0].reviewLabel, "Lodgist-reviewed");
+  } finally {
+    server.close();
+  }
+});
+
+test("admin trust verification validates all components and persists the weighted score", async () => {
+  const { rows, calls, prisma, trustComponents } = memory([home()]);
+  const server = await listen(buildApp(prisma));
+  const checks = Object.fromEntries(
+    TRUST_COMPONENTS.map(({ key }) => [
+      key,
+      { passed: key === "title_document" || key === "landlord_identity" },
+    ]),
+  );
+
+  try {
+    const missing = await call(server, "POST", "/api/admin/listings/4/verify-components", {
+      bearer: ADMIN,
+      body: { checks: { title_document: { passed: true } } },
+    });
+    assert.equal(missing.status, 400);
+    assert.equal(calls.trustUpsert, 0);
+
+    const invalid = await call(server, "POST", "/api/admin/listings/4/verify-components", {
+      bearer: ADMIN,
+      body: {
+        checks: {
+          ...checks,
+          title_document: { passed: "true" },
+        },
+      },
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(calls.trustUpsert, 0);
+
+    const oversizedNotes = await call(server, "POST", "/api/admin/listings/4/verify-components", {
+      bearer: ADMIN,
+      body: {
+        checks: {
+          ...checks,
+          title_document: { passed: true, notes: "x".repeat(1001) },
+        },
+      },
+    });
+    assert.equal(oversizedNotes.status, 400);
+    assert.equal(calls.trustUpsert, 0);
+
+    const owner = await call(server, "POST", "/api/admin/listings/4/verify-components", {
+      bearer: OWNER,
+      body: { checks },
+    });
+    assert.equal(owner.status, 403);
+    assert.equal(calls.trustUpsert, 0);
+
+    checks.agent_physical_visit = { passed: false, notes: "Inspection pending." };
+    const verified = await call(server, "POST", "/api/admin/listings/4/verify-components", {
+      bearer: ADMIN,
+      body: { checks },
+    });
+    assert.equal(verified.status, 200);
+    assert.equal(verified.body.data.truthIndex, 55);
+    assert.equal(rows[0].truthIndex, 55);
+    assert.equal(trustComponents.size, TRUST_COMPONENTS.length);
+    assert.equal(trustComponents.get("agent_physical_visit").notes, "Inspection pending.");
+    assert.equal(trustComponents.get("agent_physical_visit").verifiedAt, null);
+    assert.equal(verified.body.data.evidenceVerified, false);
+    assert.equal(verified.body.data.latestAudit.action, "verify_components");
+    assert.equal(verified.body.data.latestAudit.truthIndex, 55);
+    assert.equal(calls.trustUpsert, TRUST_COMPONENTS.length);
+  } finally {
+    server.close();
+  }
+});
+
+test("concurrent admin component reviews retain both audit entries", async () => {
+  const { rows, prisma } = memory([home({ adminAudit: [] })]);
+  const secondAdmin = token({ id: 3, email: "second@example.com", name: "Second Admin", role: "STUDIO_ADMIN" });
+  let entered = 0;
+  let startBoth;
+  const bothStarted = new Promise((resolve) => { startBoth = resolve; });
+  let lockTail = Promise.resolve();
+
+  // Simulate the database row lock and ensure both requests start together.
+  // Without the lock/read-in-transaction, both capture the same pre-write audit.
+  prisma.$transaction = async (operation) => {
+    if (++entered === 2) startBoth();
+    await bothStarted;
+    let release;
+    const transaction = {
+      ...prisma,
+      $queryRaw: async (query, id) => {
+        assert.match(query.join("?"), /FOR UPDATE/);
+        assert.equal(id, 4);
+        const previous = lockTail;
+        lockTail = new Promise((resolve) => { release = resolve; });
+        await previous;
+        return [{ id }];
+      },
+    };
+    try {
+      return await operation(transaction);
+    } finally {
+      release?.();
+    }
+  };
+
+  const checks = (passed) => Object.fromEntries(TRUST_COMPONENTS.map(({ key }) => [key, { passed }]));
+  const server = await listen(buildApp(prisma));
+  try {
+    const [first, second] = await Promise.all([
+      call(server, "POST", "/api/admin/listings/4/verify-components", {
+        bearer: ADMIN, body: { checks: checks(true) }, timeoutMs: 3000,
+      }),
+      call(server, "POST", "/api/admin/listings/4/verify-components", {
+        bearer: secondAdmin, body: { checks: checks(false) }, timeoutMs: 3000,
+      }),
+    ]);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    const audit = rows[0].adminAudit;
+    assert.equal(audit.length, 2);
+    assert.deepEqual(audit.map((entry) => entry.adminId).sort(), [2, 3]);
+    assert.deepEqual(audit.map((entry) => entry.truthIndex).sort((a, b) => a - b), [0, 100]);
   } finally {
     server.close();
   }
@@ -519,6 +662,10 @@ test("admin listing actions return JSON 5xx when the database update fails", asy
       ["/api/admin/listings/4/approve", undefined],
       ["/api/admin/listings/4/reject", { reason: "Photos do not match the address." }],
       ["/api/admin/listings/4/verify", undefined],
+      [
+        "/api/admin/listings/4/verify-components",
+        { checks: Object.fromEntries(TRUST_COMPONENTS.map(({ key }) => [key, { passed: false }])) },
+      ],
     ];
     for (const [path, body] of actions) {
       const res = await call(server, "POST", path, { bearer: ADMIN, body, timeoutMs: 2000 });
