@@ -332,15 +332,18 @@ function adminListingsRouter(prisma) {
     if (parsed.error) return res.status(400).json({ success: false, error: parsed.error });
 
     try {
-      const existing = await loadListing(id);
-      if (!existing) return res.status(404).json({ success: false, error: "Listing not found" });
-      if (isExampleListing(existing)) {
-        return res.status(409).json({ success: false, error: "Example listings cannot be verified." });
-      }
-
       const truthIndex = calculateTruthIndex(parsed.checks);
-      const checkedAt = new Date();
       const result = await prisma.$transaction(async (transaction) => {
+        // Serialize component reviews before reading the audit snapshot.
+        // Parameterized row lock is held until the transaction completes.
+        await transaction.$queryRaw`SELECT "id" FROM "Listing" WHERE "id" = ${id} FOR UPDATE`;
+        const existing = await transaction.listing.findUnique({ where: { id }, select: ADMIN_SELECT });
+        if (!existing) return { status: 404, error: "Listing not found" };
+        if (isExampleListing(existing)) {
+          return { status: 409, error: "Example listings cannot be verified." };
+        }
+
+        const checkedAt = new Date();
         const components = [];
         for (const component of TRUST_COMPONENTS) {
           const check = parsed.checks[component.key];
@@ -388,13 +391,16 @@ function adminListingsRouter(prisma) {
             adminAudit: appendAudit(existing, audit),
           },
         });
-        return { updated, components };
+        return { existing, updated, components };
       });
+      if (result.error) {
+        return res.status(result.status).json({ success: false, error: result.error });
+      }
 
       return res.json({
         success: true,
         data: {
-          ...adminView({ ...existing, ...result.updated }),
+          ...adminView({ ...result.existing, ...result.updated }),
           truthIndex,
           components: result.components,
         },

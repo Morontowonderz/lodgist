@@ -87,6 +87,7 @@ function memory(initial) {
         return { ...saved };
       },
     },
+    $queryRaw: async (_query, id) => rows.filter((row) => row.id === id).map((row) => ({ id: row.id })),
     $transaction: async (operation) => operation(prisma),
     review: {
       groupBy: async () => [],
@@ -364,6 +365,60 @@ test("admin trust verification validates all components and persists the weighte
     assert.equal(verified.body.data.latestAudit.action, "verify_components");
     assert.equal(verified.body.data.latestAudit.truthIndex, 55);
     assert.equal(calls.trustUpsert, TRUST_COMPONENTS.length);
+  } finally {
+    server.close();
+  }
+});
+
+test("concurrent admin component reviews retain both audit entries", async () => {
+  const { rows, prisma } = memory([home({ adminAudit: [] })]);
+  const secondAdmin = token({ id: 3, email: "second@example.com", name: "Second Admin", role: "STUDIO_ADMIN" });
+  let entered = 0;
+  let startBoth;
+  const bothStarted = new Promise((resolve) => { startBoth = resolve; });
+  let lockTail = Promise.resolve();
+
+  // Simulate the database row lock and ensure both requests start together.
+  // Without the lock/read-in-transaction, both capture the same pre-write audit.
+  prisma.$transaction = async (operation) => {
+    if (++entered === 2) startBoth();
+    await bothStarted;
+    let release;
+    const transaction = {
+      ...prisma,
+      $queryRaw: async (query, id) => {
+        assert.match(query.join("?"), /FOR UPDATE/);
+        assert.equal(id, 4);
+        const previous = lockTail;
+        lockTail = new Promise((resolve) => { release = resolve; });
+        await previous;
+        return [{ id }];
+      },
+    };
+    try {
+      return await operation(transaction);
+    } finally {
+      release?.();
+    }
+  };
+
+  const checks = (passed) => Object.fromEntries(TRUST_COMPONENTS.map(({ key }) => [key, { passed }]));
+  const server = await listen(buildApp(prisma));
+  try {
+    const [first, second] = await Promise.all([
+      call(server, "POST", "/api/admin/listings/4/verify-components", {
+        bearer: ADMIN, body: { checks: checks(true) }, timeoutMs: 3000,
+      }),
+      call(server, "POST", "/api/admin/listings/4/verify-components", {
+        bearer: secondAdmin, body: { checks: checks(false) }, timeoutMs: 3000,
+      }),
+    ]);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    const audit = rows[0].adminAudit;
+    assert.equal(audit.length, 2);
+    assert.deepEqual(audit.map((entry) => entry.adminId).sort(), [2, 3]);
+    assert.deepEqual(audit.map((entry) => entry.truthIndex).sort((a, b) => a - b), [0, 100]);
   } finally {
     server.close();
   }
