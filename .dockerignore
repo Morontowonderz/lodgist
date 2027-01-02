@@ -30,6 +30,12 @@ plans
 .env
 .env.local
 .env*.local
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*-key.json
 *.csv
 
 # Build artifacts
